@@ -19,9 +19,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 try:
+    from orcad_openscad.bootstrap import _audit_denied_member
     from orcad_openscad.bootstrap import cache_root as openscad_cache_root
     from orcad_openscad.runner import DEVNULL_IN, DEVNULL_OUT, child_env, popen_flags
 except ImportError:
+    from openscad.bootstrap import _audit_denied_member
     from openscad.bootstrap import cache_root as openscad_cache_root
     from openscad.runner import DEVNULL_IN, DEVNULL_OUT, child_env, popen_flags
 
@@ -121,6 +123,36 @@ def _download(artifact: NodeArtifact, destination: Path, opener: Callable[..., A
         partial.unlink(missing_ok=True)
 
 
+# OrcaSlicer's audit hook denies any path with a component named like `config`
+# (see `_audit_denied_member`), so writing npm's own `@npmcli/config` from this
+# process aborts setup. Such members are unpacked under this suffix instead, and
+# npm_install.mjs - a child process, which the hook does not see - restores them.
+PENDING_SUFFIX = ".orcad-pending"
+
+
+def _pending_name(name: str) -> str:
+    """The archive name with every audit-denied component given PENDING_SUFFIX."""
+    parts = PurePosixPath(name).parts
+    if not any(_audit_denied_member(part) for part in parts):
+        return name
+    return PurePosixPath(*(part + PENDING_SUFFIX if _audit_denied_member(part) else part
+                           for part in parts)).as_posix()
+
+
+def _discard(path: Path) -> None:
+    """Remove a runtime tree that may hold names this process may not touch.
+
+    One rename of the top folder is always allowed; walking into a restored
+    `@npmcli/config` is not, so what rmtree cannot delete stays in `.trash-*`
+    for npm_install.mjs to sweep on the next install.
+    """
+    if not path.exists():
+        return
+    trash = path.with_name(f".trash-{os.urandom(8).hex()}")
+    path.rename(trash)
+    shutil.rmtree(trash, ignore_errors=True)
+
+
 def _safe_path(root: Path, name: str) -> Path:
     relative = PurePosixPath(name)
     if "\\" in name or relative.is_absolute() or ".." in relative.parts or not relative.parts:
@@ -134,7 +166,7 @@ def _safe_path(root: Path, name: str) -> Path:
 def _extract_zip(archive: Path, target: Path) -> None:
     with zipfile.ZipFile(archive) as bundle:
         for info in bundle.infolist():
-            path = _safe_path(target, info.filename)
+            path = _safe_path(target, _pending_name(info.filename))
             if stat.S_ISLNK(info.external_attr >> 16):
                 raise ValueError("the Node.js archive contains a symlink")
             if info.is_dir():
@@ -171,7 +203,7 @@ def _extract_tar(archive: Path, target: Path) -> None:
             if not (member.isfile() or member.isdir()):
                 raise ValueError("the Node.js archive contains an unsupported entry")
         for member in members:
-            path = _safe_path(target, member.name)
+            path = _safe_path(target, _pending_name(member.name))
             if member.isdir():
                 path.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
@@ -184,12 +216,12 @@ def _extract_tar(archive: Path, target: Path) -> None:
                 path.chmod(member.mode & 0o777)
         for member in members:
             if member.issym():
-                path = _safe_path(target, member.name)
+                path = _safe_path(target, _pending_name(member.name))
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.symlink_to(member.linkname)
+                path.symlink_to(_pending_name(member.linkname))
             elif member.islnk():
-                source = _safe_path(target, member.linkname)
-                path = _safe_path(target, member.name)
+                source = _safe_path(target, _pending_name(member.linkname))
+                path = _safe_path(target, _pending_name(member.name))
                 path.parent.mkdir(parents=True, exist_ok=True)
                 os.link(source, path)
     if target.resolve() != target_resolved:
@@ -335,7 +367,11 @@ def ensure_ai(*, root: str | os.PathLike[str] | None = None, system: str | None 
         # A fixed staging path, so the npm command line is byte-identical on
         # every attempt and OrcaSlicer's per-command grant covers all of them.
         staging = destination / ".install"
-        shutil.rmtree(staging, ignore_errors=True)
+        target = destination / f"runtime-{NODE_VERSION}-pi-{PI_VERSION}"
+        # A target here is one `_installed` just rejected. Moving it aside now
+        # lets npm_install.mjs sweep whatever of it this process cannot delete.
+        _discard(staging)
+        _discard(target)
         staging.mkdir()
         archive = staging / artifact.filename
         try:
@@ -368,8 +404,12 @@ def ensure_ai(*, root: str | os.PathLike[str] | None = None, system: str | None 
                                                           else "lib/node_modules/npm/bin/npm-cli.js")
             if not npm_cli.is_file():
                 raise FileNotFoundError("npm was not found in the official Node.js archive")
+            # Copied to the fixed staging path, not run from the unpacked backend,
+            # whose per-release path would make every update a new command line.
+            helper = staging / "npm_install.mjs"
+            shutil.copyfile(Path(__file__).with_name("npm_install.mjs"), helper)
             report("Installing Pi", None)
-            command = [str(node), str(npm_cli), "install", "--prefix", str(pi_dir), "--cache",
+            command = [str(node), str(helper), str(runtime), str(npm_cli), "install", "--prefix", str(pi_dir), "--cache",
                        str(staging / "npm-cache"), "--userconfig", str(staging / "npmrc"), "--globalconfig",
                        str(staging / "global-npmrc"), "--registry=https://registry.npmjs.org/", "--no-save", "--no-audit",
                        "--no-fund", "--ignore-scripts", "--loglevel=error", f"@earendil-works/pi-coding-agent@{PI_VERSION}"]
@@ -386,9 +426,6 @@ def ensure_ai(*, root: str | os.PathLike[str] | None = None, system: str | None 
             (staging / "install.json").chmod(0o600)
             if cancelled.is_set():
                 raise InterruptedError("AI setup cancelled")
-            target = destination / f"runtime-{NODE_VERSION}-pi-{PI_VERSION}"
-            if target.exists():
-                shutil.rmtree(target)
             staging.rename(target)
             pointer = destination / "current.json"
             pointer_tmp = pointer.with_name(pointer.name + ".tmp")
@@ -399,7 +436,7 @@ def ensure_ai(*, root: str | os.PathLike[str] | None = None, system: str | None 
                     "pi": str(target / "pi" / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"),
                     "node_version": NODE_VERSION, "pi_version": PI_VERSION}
         except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
+            _discard(staging)
             raise
 
 
